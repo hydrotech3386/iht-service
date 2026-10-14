@@ -782,8 +782,8 @@
   <div class="modal" style="max-width:520px">
     <h2 id="photoTitle">📷 Photos</h2>
     <div class="photo-grid" id="photoGrid"></div>
-    <button class="photo-upload-btn" id="photoUploadBtn" onclick="triggerPhotoUpload()">📷 Add Photo</button>
-    <input type="file" id="photoFileInput" accept="image/*" capture="environment" style="display:none" onchange="handlePhotoFile(event)">
+    <button class="photo-upload-btn" id="photoUploadBtn" onclick="triggerPhotoUpload()">📷 Add Photos</button>
+    <input type="file" id="photoFileInput" accept="image/*" multiple style="display:none" onchange="handlePhotoFile(event)">
     <div id="photoUploadMsg" style="font-size:12px;color:#aaa;min-height:16px;text-align:center;margin-top:6px"></div>
     <div class="modal-actions" style="margin-top:10px">
       <button class="btn-cancel" onclick="closePhotoBg()">Close</button>
@@ -3811,46 +3811,37 @@ function compressImage(file, maxPx, quality) {
   });
 }
 
-function handlePhotoFile(event) {
-  const file = event.target.files[0];
-  if (!file || !photoContext) return;
-  const msg = document.getElementById('photoUploadMsg');
-  msg.style.color = '#aaa';
-  msg.textContent = 'Uploading photo…';
-  const by = document.getElementById('userName').textContent || '';
-  compressImage(file, 1200, 0.75).then(blob => {
+// Uploads one image and appends it to the job/request. Resolves with the resolved job
+// index so a batch can fire a single notification at the end. Callers MUST run these
+// sequentially — each one does a read-modify-write on the photos array, so overlapping
+// uploads would drop photos.
+function uploadOnePhoto(file, by, ctx) {
+  return compressImage(file, 1200, 0.75).then(blob => {
     const ts = Date.now();
-    if (photoContext.mode === 'request') {
-      // For requests, upload to Storage then save URL
-      const storagePath = `request-photos/${photoContext.reqKey}/${ts}.jpg`;
+    if (ctx.mode === 'request') {
+      const storagePath = `request-photos/${ctx.reqKey}/${ts}.jpg`;
       const storageRef = fbStorage.ref(storagePath);
       return storageRef.put(blob).then(() => storageRef.getDownloadURL()).then(url => {
         const newPhoto = { url, ts, by, uploadedByUid: currentUser ? currentUser.uid : null, storagePath };
-        firebase.database().ref('requests/' + photoContext.reqKey + '/photos').once('value').then(snap => {
+        return firebase.database().ref('requests/' + ctx.reqKey + '/photos').once('value').then(snap => {
           const photos = snap.val() || [];
           photos.push(newPhoto);
-          return firebase.database().ref('requests/' + photoContext.reqKey + '/photos').set(photos).then(() => {
+          return firebase.database().ref('requests/' + ctx.reqKey + '/photos').set(photos).then(() => {
             renderPhotoGrid(photos);
-            msg.style.color = '#4caf50';
-            msg.textContent = '✓ Photo added.';
-            setTimeout(() => { msg.textContent = ''; }, 2000);
+            return null;
           });
-        }).catch(() => {
-          msg.style.color = '#e94560';
-          msg.textContent = 'Failed to save photo.';
         });
       });
     }
-    const dayKey = photoContext.dayKey;
-    const jobId = photoContext.jobId;
-    const jobIdx = photoContext.jobIdx;
-    msg.textContent = 'Uploading…';
+    const dayKey = ctx.dayKey;
+    const jobId = ctx.jobId;
+    const jobIdx = ctx.jobIdx;
     const storagePath = `job-photos/${dayKey}_${jobIdx}/${ts}.jpg`;
     const storageRef = fbStorage.ref(storagePath);
     return storageRef.put(blob).then(() => storageRef.getDownloadURL()).then(url => {
       const newPhoto = { url, ts, by, uploadedByUid: currentUser ? currentUser.uid : null, storagePath };
       // Re-read the current job index from Firebase to handle concurrent job additions/deletions
-      fbRef.child('schedule/' + dayKey + '/jobs').once('value').then(snap => {
+      return fbRef.child('schedule/' + dayKey + '/jobs').once('value').then(snap => {
         const rawJobs = snap.val();
         const fbJobs = rawJobs ? (Array.isArray(rawJobs) ? rawJobs : Object.values(rawJobs)) : [];
         // Find job by jobId if available, else fall back to index
@@ -3875,22 +3866,54 @@ function handlePhotoFile(event) {
             currentJob.photos = existingPhotos;
             renderPhotoGrid(existingPhotos);
             renderDay();
-            sendJobEventNotification(currentJob, dayKey, targetIdx,
-              currentUser ? currentUser.uid : null, by || 'Someone', 'photo');
           }
-          msg.style.color = '#4caf50';
-          msg.textContent = '✓ Photo added.';
-          setTimeout(() => { msg.textContent = ''; }, 2000);
+          return targetIdx;
         });
-      }).catch(() => {
-        msg.style.color = '#e94560';
-        msg.textContent = 'Failed to save photo.';
       });
     });
-  }).catch(err => {
-    console.error('Photo upload failed', err);
-    msg.style.color = '#e94560';
-    msg.textContent = 'Upload failed.';
+  });
+}
+
+function handlePhotoFile(event) {
+  const files = Array.from(event.target.files || []);
+  if (!files.length || !photoContext) return;
+  const msg = document.getElementById('photoUploadMsg');
+  const btn = document.getElementById('photoUploadBtn');
+  const by = document.getElementById('userName').textContent || '';
+  const ctx = photoContext;          // pin the target: the modal may be closed mid-batch
+  const total = files.length;
+  let done = 0, failed = 0, lastIdx = null;
+  if (btn) btn.disabled = true;
+
+  const step = i => {
+    if (i >= total) return Promise.resolve();
+    msg.style.color = '#aaa';
+    msg.textContent = total > 1 ? `Uploading ${i + 1} of ${total}…` : 'Uploading photo…';
+    return uploadOnePhoto(files[i], by, ctx)
+      .then(idx => { done++; if (idx !== null && idx !== undefined) lastIdx = idx; })
+      .catch(err => { failed++; console.error('Photo upload failed', err); })
+      .then(() => step(i + 1));
+  };
+
+  step(0).then(() => {
+    if (btn) btn.disabled = false;
+    if (!done) {
+      msg.style.color = '#e94560';
+      msg.textContent = total > 1 ? 'All uploads failed.' : 'Upload failed.';
+      return;
+    }
+    msg.style.color = failed ? '#f39c12' : '#4caf50';
+    msg.textContent = failed
+      ? `✓ ${done} added · ${failed} failed`
+      : `✓ ${done} photo${done === 1 ? '' : 's'} added.`;
+    setTimeout(() => { msg.textContent = ''; }, 2500);
+    // One notification per batch, not per photo
+    if (ctx.mode !== 'request' && lastIdx !== null) {
+      const job = getDayData(ctx.dayKey).jobs[lastIdx];
+      if (job) sendJobEventNotification(job, ctx.dayKey, lastIdx,
+        currentUser ? currentUser.uid : null, by || 'Someone', 'photo',
+        done > 1 ? '🖼 ' + done + ' photos' : '');
+    }
   });
 }
 
