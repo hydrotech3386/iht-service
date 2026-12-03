@@ -1167,40 +1167,6 @@ function sendTelegramToJobTechnicians(job, text, excludeUid) {
   }).catch(() => {});
 }
 
-function sendJobEventNotification(job, dayKey, jobIdx, actorUid, actorName, eventType, extraLine) {
-  try {
-    var icons = { photo: '📷', file: '📎', location: '📍' };
-    var labels = { photo: 'Photo Attached', file: 'File Attached', location: 'Location Shared' };
-    var tgMsg = (icons[eventType] || '🔔') + ' <b>' + (labels[eventType] || 'Job Update') + '</b>\n' +
-      '👤 <b>' + (job.customer || 'Job') + '</b>' +
-      (job.address ? '\n📍 ' + job.address : '') +
-      '\n📅 ' + dayKey +
-      (extraLine ? '\n' + extraLine : '') +
-      '\n✍️ By: ' + actorName;
-    var notifTs = Date.now();
-    var notifKey = 'e_' + (actorUid || 'anon') + '_' + notifTs;
-    if (sentNotifKeys.has(notifKey)) return;
-    sentNotifKeys.add(notifKey);
-    var notifData = { type: eventType, customer: job.customer || '', dayKey: dayKey, jobIdx: jobIdx,
-      fromName: actorName, preview: labels[eventType] || 'Job update', ts: notifTs, read: false };
-    var teamArr = toTeamArr(job.team);
-    firebase.database().ref('users').once('value').then(function(snap) {
-      var sentTg = new Set();
-      snap.forEach(function(child) {
-        var u = child.val(); var uid = child.key;
-        if (uid === actorUid) return;
-        var ok = u.role === 'admin' || uid === job.salesmanUid || (u.role === 'technician' && teamArr.includes(u.name));
-        if (!ok) return;
-        firebase.database().ref('notifications/' + uid + '/' + notifKey).set(notifData).catch(function(){});
-        if (u.telegramChatId && !sentTg.has(u.telegramChatId)) {
-          sentTg.add(u.telegramChatId);
-          sendTelegram(u.telegramChatId, tgMsg);
-        }
-      });
-    }).catch(function(){});
-  } catch(e) {}
-}
-
 function sendTelegramToUser(uid, text) {
   if (!uid) return;
   firebase.database().ref('users/' + uid + '/telegramChatId').once('value').then(snap => {
@@ -2258,39 +2224,6 @@ function setJobStatus(idx, dayKey, newStatus) {
   saveJobField(dayKey, idx, 'status', newStatus);
   if (job.maintenanceId || job.maintenance) updateMaintenanceOnStatus(job, dayKey, newStatus);
   renderDay();
-
-  const actorName = (document.getElementById('userName') || {}).textContent || 'Someone';
-  const actorUid = currentUser ? currentUser.uid : null;
-  const tgMsg = (STATUS_ICONS[newStatus] || '🔄') + ' <b>Job Status: ' + STATUS_LABELS[newStatus] + '</b>\n' +
-    '👤 <b>' + (job.customer || 'Job') + '</b>' +
-    (job.address ? '\n📍 ' + job.address : '') +
-    '\n📅 ' + dayKey +
-    (job.team ? '\n👷 Team: ' + job.team : '') +
-    '\n✍️ By: ' + actorName;
-  const notifTs = Date.now();
-  const notifKey = 's_' + (actorUid || 'anon') + '_' + notifTs;
-  if (sentNotifKeys.has(notifKey)) return;
-  sentNotifKeys.add(notifKey);
-  const notifData = {
-    type: 'status', statusValue: newStatus,
-    customer: job.customer || '', dayKey: dayKey, jobIdx: idx,
-    fromName: actorName, preview: STATUS_LABELS[newStatus], ts: notifTs, read: false
-  };
-  const teamArr = toTeamArr(job.team);
-  firebase.database().ref('users').once('value').then(function(snap) {
-    const sentTg = new Set();
-    snap.forEach(function(child) {
-      const u = child.val(); const uid = child.key;
-      if (uid === actorUid) return;
-      const ok = u.role === 'admin' || uid === job.salesmanUid || (u.role === 'technician' && teamArr.includes(u.name));
-      if (!ok) return;
-      firebase.database().ref('notifications/' + uid + '/' + notifKey).set(notifData).catch(function(){});
-      if (u.telegramChatId && !sentTg.has(u.telegramChatId)) {
-        sentTg.add(u.telegramChatId);
-        sendTelegram(u.telegramChatId, tgMsg);
-      }
-    });
-  }).catch(function(){});
 }
 
 let state = {
@@ -3248,7 +3181,6 @@ function addComment() {
     job.address ? `📍 ${job.address}` : null,
     `📅 ${dayKey}`
   ].filter(Boolean).join('\n');
-  const adminMsg = `💬 <b>New Comment</b>\n👤 <b>${job.customer || 'Job'}</b>\n${jobInfo}\n✍️ ${authorName}: ${preview}`;
   const jobMsg = `💬 <b>New Comment on Your Job</b>\n👤 <b>${job.customer || 'Job'}</b>\n${jobInfo}\n✍️ ${authorName}: ${preview}`;
   const teamArr = toTeamArr(job.team);
   const notifTs = Date.now();
@@ -3262,14 +3194,13 @@ function addComment() {
       const u = child.val(); const uid = child.key;
       if (uid === authorUid) return;
       let isRecipient = false;
-      if (u.role === 'admin') isRecipient = true;
-      else if (uid === job.salesmanUid) isRecipient = true;
+      if (uid === job.salesmanUid) isRecipient = true;
       else if (u.role === 'technician' && teamArr.includes(u.name)) isRecipient = true;
       if (!isRecipient) return;
       firebase.database().ref('notifications/' + uid + '/' + notifKey).set(notifBase).catch(() => {});
       if (u.telegramChatId && !sentTg.has(u.telegramChatId)) {
         sentTg.add(u.telegramChatId);
-        sendTelegram(u.telegramChatId, u.role === 'admin' ? adminMsg : jobMsg);
+        sendTelegram(u.telegramChatId, jobMsg);
       }
     });
   }).catch(() => {});
@@ -3907,13 +3838,6 @@ function handlePhotoFile(event) {
       ? `✓ ${done} added · ${failed} failed`
       : `✓ ${done} photo${done === 1 ? '' : 's'} added.`;
     setTimeout(() => { msg.textContent = ''; }, 2500);
-    // One notification per batch, not per photo
-    if (ctx.mode !== 'request' && lastIdx !== null) {
-      const job = getDayData(ctx.dayKey).jobs[lastIdx];
-      if (job) sendJobEventNotification(job, ctx.dayKey, lastIdx,
-        currentUser ? currentUser.uid : null, by || 'Someone', 'photo',
-        done > 1 ? '🖼 ' + done + ' photos' : '');
-    }
   });
 }
 
@@ -4082,8 +4006,6 @@ function handleFileUpload(event) {
             if (currentJob) {
               currentJob.photos = photos;
               renderDay();
-              sendJobEventNotification(currentJob, dayKey, targetIdx,
-                currentUser ? currentUser.uid : null, by || 'Someone', 'photo');
             }
             msg.style.color = '#4caf50';
             msg.textContent = '✓ Saved to Photos.';
@@ -4147,8 +4069,6 @@ function handleFileUpload(event) {
           currentJob.files = files;
           renderFileList(files);
           renderDay();
-          sendJobEventNotification(currentJob, dayKey, targetIdx,
-            currentUser ? currentUser.uid : null, by || 'Someone', 'file');
         }
         msg.style.color = '#4caf50';
         msg.textContent = '✓ File added.';
@@ -4385,39 +4305,6 @@ let currentVehicle = 'maxus';
 function recVehicle(r) { return (r && r.vehicle && VEHICLES[r.vehicle]) ? r.vehicle : 'maxus'; }
 function vehicleOf(key) { return VEHICLES[key] || VEHICLES.maxus; }
 
-function sendMaxusNotification(record, action) {
-  try {
-    const actorUid = currentUser ? currentUser.uid : null;
-    const actorName = document.getElementById('userName').textContent || 'Someone';
-    const dateFmt = new Date(record.date + 'T00:00:00').toLocaleDateString('en-GB', { weekday:'short', day:'numeric', month:'short' });
-    const slotLabel = { AM:'AM (Morning)', PM:'PM (Afternoon)', FULL:'Full Day' }[record.slot] || record.slot;
-    const actionLabel = action === 'booked' ? 'booked' : 'cancelled booking for';
-    const veh = vehicleOf(recVehicle(record));
-    const preview = `${actorName} ${actionLabel} ${veh.name} ${slotLabel} on ${dateFmt}${record.destination ? ' → '+record.destination : ''}`;
-    const tgMsg = `${veh.icon} <b>${veh.name} ${action === 'booked' ? 'Reserved' : 'Booking Cancelled'}</b>\n` +
-      `📅 ${dateFmt} · ${slotLabel}\n` +
-      (record.destination ? `📍 ${record.destination}\n` : '') +
-      (record.purpose ? `📋 ${record.purpose}\n` : '') +
-      `👤 By: ${actorName}`;
-    const notifTs = Date.now();
-    const notifKey = 'maxus_' + (actorUid || 'anon') + '_' + notifTs;
-    const notifData = { type: 'maxus', vehicle: recVehicle(record), customer: veh.icon + ' ' + veh.name, preview, fromName: actorName, fromUid: actorUid, date: record.date, slot: record.slot, ts: notifTs, read: false };
-    firebase.database().ref('users').once('value').then(snap => {
-      const sentTg = new Set();
-      snap.forEach(child => {
-        const u = child.val(); const uid = child.key;
-        if (uid === actorUid) return; // don't notify yourself
-        if (u.role !== 'admin' && u.role !== 'salesman') return;
-        firebase.database().ref('notifications/' + uid + '/' + notifKey).set(notifData).catch(() => {});
-        if (u.telegramChatId && !sentTg.has(u.telegramChatId)) {
-          sentTg.add(u.telegramChatId);
-          sendTelegram(u.telegramChatId, tgMsg);
-        }
-      });
-    }).catch(() => {});
-  } catch(e) {}
-}
-
 const MAXUS_SLOT_LABEL = { AM: '🌅 AM (Morning)', PM: '🌆 PM (Afternoon)', FULL: '☀ Full Day' };
 
 function getMaxusForDate(date, vehicle) {
@@ -4539,7 +4426,6 @@ function saveMaxusReservation() {
       document.getElementById('maxusFormWrap').style.display = 'none';
       renderMaxusList();
       renderMaxusRow();
-      sendMaxusNotification(record, 'booked');
     })
     .catch(e => { errEl.textContent = 'Failed: ' + e.message; });
 }
@@ -4551,7 +4437,6 @@ function cancelMaxusReservation(key) {
     .then(() => {
       renderMaxusList();
       renderMaxusRow();
-      if (record) sendMaxusNotification(record, 'cancelled');
     })
     .catch(e => alert('Failed: ' + e.message));
 }
@@ -4664,9 +4549,6 @@ function shareJobLocation(dayKey, jobIdx) {
     };
     saveJobField(dayKey, jobIdx, 'location', job.location);
     renderDay();
-    const mapsUrl = 'https://maps.google.com/?q=' + lat + ',' + lng;
-    sendJobEventNotification(job, dayKey, jobIdx,
-      currentUser ? currentUser.uid : null, job.location.by || 'Someone', 'location', '🗺 ' + mapsUrl);
   }, () => {
     alert('Location access denied or unavailable. Please allow location permission in your browser.');
   }, { enableHighAccuracy: true, timeout: 10000 });
