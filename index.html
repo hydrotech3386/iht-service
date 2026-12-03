@@ -2224,6 +2224,32 @@ function setJobStatus(idx, dayKey, newStatus) {
   saveJobField(dayKey, idx, 'status', newStatus);
   if (job.maintenanceId || job.maintenance) updateMaintenanceOnStatus(job, dayKey, newStatus);
   renderDay();
+  // Only cancellations notify (salesman only); in-progress / completed are silent
+  if (newStatus === 'cancelled') {
+    notifySalesmanJobChange(job, dayKey, idx, 'cancelled',
+      '❌ <b>Job Cancelled</b>\n👤 <b>' + (job.customer || 'Job') + '</b>' +
+      (job.address ? '\n📍 ' + job.address : '') + '\n📅 ' + dayKey,
+      'Job cancelled');
+  }
+}
+
+// In-app + Telegram notification to the job's salesman only (skipped if they made the change)
+function notifySalesmanJobChange(job, dayKey, jobIdx, statusValue, tgMsg, preview) {
+  try {
+    const uid = job.salesmanUid;
+    const actorUid = currentUser ? currentUser.uid : null;
+    if (!uid || uid === actorUid) return;
+    const actorName = (document.getElementById('userName') || {}).textContent || 'Someone';
+    const ts = Date.now();
+    const key = 's_' + (actorUid || 'anon') + '_' + ts;
+    if (sentNotifKeys.has(key)) return;
+    sentNotifKeys.add(key);
+    firebase.database().ref('notifications/' + uid + '/' + key).set({
+      type: 'status', statusValue, customer: job.customer || '', dayKey, jobIdx,
+      fromName: actorName, preview, ts, read: false
+    }).catch(() => {});
+    sendTelegramToUser(uid, tgMsg + '\n✍️ By: ' + actorName);
+  } catch (e) {}
 }
 
 let state = {
@@ -2977,13 +3003,14 @@ function confirmReschedule() {
     salesmanUid: job.salesmanUid || null,
     rescheduledTo: newDate
   };
-  getDayData(newDate).jobs.push(job);
-  // Notify salesman
+  const newIdx = getDayData(newDate).jobs.push(job) - 1;
+  // Notify salesman only
   if (job.salesmanUid) {
     const [y,m,d] = newDate.split('-').map(Number);
     const dateStr = new Date(y, m-1, d).toLocaleDateString('en-GB', {day:'numeric', month:'short', year:'numeric'});
-    sendTelegramToUser(job.salesmanUid,
-      `📅 <b>Job Rescheduled</b>\n👤 <b>${job.customer || 'Job'}</b>${job.address ? `\n📍 ${job.address}` : ''}\nNew date: <b>${dateStr}</b>`);
+    notifySalesmanJobChange(job, newDate, newIdx, 'rescheduled',
+      `📅 <b>Job Rescheduled</b>\n👤 <b>${job.customer || 'Job'}</b>${job.address ? `\n📍 ${job.address}` : ''}\nFrom: ${currentDay}\nNew date: <b>${dateStr}</b>`,
+      'Rescheduled to ' + dateStr);
   }
   document.getElementById('rescheduleBg').classList.remove('open');
   // Navigate to the new week/day
@@ -5216,7 +5243,7 @@ function renderNotifications() {
       : new Date(n.ts).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
     const preview = (n.preview || '').slice(0, 80);
     const dayLabel = n.dayKey ? ' · ' + n.dayKey : '';
-    const icon = n.type === 'maxus' ? vehicleOf(n.vehicle).icon : n.type === 'maintenance' ? '🔧' : n.type === 'request' ? '📋' : n.type === 'assigned' ? '✅' : n.type === 'photo' ? '📷' : n.type === 'file' ? '📎' : n.type === 'location' ? '📍' : n.type === 'status' ? (n.statusValue === 'completed' ? '✅' : n.statusValue === 'in-progress' ? '🔧' : n.statusValue === 'cancelled' ? '❌' : '⏳') : '✍️';
+    const icon = n.type === 'maxus' ? vehicleOf(n.vehicle).icon : n.type === 'maintenance' ? '🔧' : n.type === 'request' ? '📋' : n.type === 'assigned' ? '✅' : n.type === 'photo' ? '📷' : n.type === 'file' ? '📎' : n.type === 'location' ? '📍' : n.type === 'status' ? (n.statusValue === 'completed' ? '✅' : n.statusValue === 'in-progress' ? '🔧' : n.statusValue === 'cancelled' ? '❌' : n.statusValue === 'rescheduled' ? '📅' : '⏳') : '✍️';
     const onclick = n.type === 'maxus'
       ? 'goToNotifMaxus(\'' + n.key + '\')'
       : n.type === 'maintenance'
