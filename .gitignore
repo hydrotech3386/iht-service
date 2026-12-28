@@ -1,7 +1,10 @@
 *.json
 !firebase.json
 !functions/package.json
+!tests/package.json
 *.pptx
 *.xlsx
 *.pdf
 !database.rules.json
+node_modules/
+*.log

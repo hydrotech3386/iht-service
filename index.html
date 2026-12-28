@@ -222,6 +222,9 @@
   .status-badge.in-progress{background:#2a1f00;color:#f39c12;border:1px solid #f39c12}
   .status-badge.completed{background:#0a1f0a;color:#27ae60;border:1px solid #27ae60}
   .status-badge.cancelled{background:#200a0a;color:#e94560;border:1px solid #e94560}
+  /* 'Telegram notification not sent' toast */
+  .tg-toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);width:max-content;max-width:calc(100vw - 32px);padding:10px 16px;background:#3a2430;border:1px solid #e94560;border-radius:8px;color:#fff;font-size:13px;box-shadow:0 4px 16px rgba(0,0,0,.5);z-index:10000;opacity:0;visibility:hidden;pointer-events:none;transition:opacity .2s,visibility .2s}
+  .tg-toast.show{opacity:1;visibility:visible}
   /* Status picker popup */
   #statusPickerMenu{display:none;position:fixed;z-index:9999;background:#1a1a2e;border:1px solid #2a2a4a;border-radius:10px;padding:5px;min-width:150px;box-shadow:0 6px 24px rgba(0,0,0,.7)}
   #statusPickerMenu.open{display:block}
@@ -533,6 +536,7 @@
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-storage-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-functions-compat.js"></script>
 </head>
 <body>
 
@@ -949,6 +953,8 @@
   </div>
 </div>
 
+<div class="tg-toast" id="tgToast" role="status" aria-live="polite"></div>
+
 <!-- Telegram Settings Modal -->
 <div class="modal-bg" id="tgSettingsBg">
   <div class="modal" style="max-width:380px">
@@ -1119,51 +1125,43 @@ const STATUS_CYCLE = ['pending','in-progress','completed','cancelled'];
 const STATUS_LABELS = {'pending':'Pending','in-progress':'In Progress','completed':'Completed','cancelled':'Cancelled'};
 
 // ---- Notifications ----
-const TG_TOKEN = '8371008663:AAFZVlpuQ9PAsYu1nTOUDBVr9lvAWLrnHQw';
-
 let prevCommentCounts = {};
 let isFirstSchedSnap = true;
 
 
-function sendTelegram(chatId, text) {
-  if (!chatId) return;
-  fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' })
-  }).catch(() => {});
+// Telegram goes through Cloud Functions: the bot token and the chat IDs stay on the server.
+function callFunction(name, data) {
+  return Promise.resolve().then(() => firebase.app().functions('asia-southeast1').httpsCallable(name)(data)).then(r => r.data);
+}
+
+function telegramSend(target, text) {
+  callFunction('telegramSend', { target, text })
+    .then(r => { if (r.failed > 0) showTelegramNotSent(); })
+    .catch(showTelegramNotSent);
+}
+
+let tgToastTimer = null;
+function showTelegramNotSent() {
+  const toast = document.getElementById('tgToast');
+  toast.textContent = '⚠️ Telegram notification not sent';
+  toast.classList.add('show');
+  clearTimeout(tgToastTimer);
+  tgToastTimer = setTimeout(() => toast.classList.remove('show'), 5000);
 }
 
 function sendTelegramToAdmins(text, excludeUid) {
-  firebase.database().ref('users').once('value').then(snap => {
-    snap.forEach(child => {
-      const u = child.val();
-      if (u.role === 'admin' && u.telegramChatId && child.key !== excludeUid) sendTelegram(u.telegramChatId, text);
-    });
-  }).catch(() => {});
-}
-
-function sendTelegramToJobTechnicians(job, text, excludeUid) {
-  const teamArr = Array.isArray(job.team) ? job.team :
-    (typeof job.team === 'string' ? job.team.split(',').map(s => s.trim()).filter(Boolean) : Object.values(job.team || {}));
-  if (!teamArr.length) return;
-  firebase.database().ref('users').once('value').then(snap => {
-    snap.forEach(child => {
-      const u = child.val();
-      const uid = child.key;
-      if (u.role === 'technician' && u.telegramChatId && uid !== excludeUid && teamArr.includes(u.name)) {
-        sendTelegram(u.telegramChatId, text);
-      }
-    });
-  }).catch(() => {});
+  telegramSend(excludeUid ? { kind: 'admins', excludeUid } : { kind: 'admins' }, text);
 }
 
 function sendTelegramToUser(uid, text) {
   if (!uid) return;
-  firebase.database().ref('users/' + uid + '/telegramChatId').once('value').then(snap => {
-    const chatId = snap.val();
-    if (chatId) sendTelegram(chatId, text);
-  }).catch(() => {});
+  telegramSend({ kind: 'user', uid }, text);
+}
+
+// Recipients (job's salesman + team technicians, minus the author) are worked out on the server
+function sendTelegramForJobComment(dayKey, jobIdx, text) {
+  if (!currentUser || currentUser.isAnonymous) return; // view-only visitors can't send Telegram
+  telegramSend({ kind: 'jobComment', dayKey, jobIdx }, text);
 }
 
 function openTgSettings() {
@@ -1181,27 +1179,15 @@ function findMyChatId() {
   const msg = document.getElementById('tgFindMsg');
   btn.textContent = 'Searching...';
   btn.disabled = true;
-  const now = Math.floor(Date.now() / 1000);
-  fetch(`https://api.telegram.org/bot${TG_TOKEN}/getUpdates?limit=100`)
-    .then(r => r.json())
-    .then(data => {
-      if (data.ok && data.result.length > 0) {
-        // Only consider messages sent within the last 2 minutes
-        const recent = data.result
-          .filter(u => u.message && (now - u.message.date) <= 120)
-          .sort((a, b) => b.message.date - a.message.date);
-        if (recent.length > 0) {
-          const chatId = recent[0].message.chat.id;
-          document.getElementById('tgChatIdInput').value = chatId;
-          msg.style.color = '#4caf50';
-          msg.textContent = `✓ Found your Chat ID: ${chatId}`;
-        } else {
-          msg.style.color = '#f39c12';
-          msg.textContent = 'No recent message found — send a message to @IHTServiceBot then tap again immediately.';
-        }
+  callFunction('telegramFindMyChatId')
+    .then(({ chatId }) => {
+      if (chatId) {
+        document.getElementById('tgChatIdInput').value = chatId;
+        msg.style.color = '#4caf50';
+        msg.textContent = `✓ Found your Chat ID: ${chatId}`;
       } else {
-        msg.style.color = '#e94560';
-        msg.textContent = 'No messages found. Send any message to @IHTServiceBot first.';
+        msg.style.color = '#f39c12';
+        msg.textContent = 'No recent message found — send a message to @IHTServiceBot then tap again immediately.';
       }
     })
     .catch(() => {
@@ -3169,7 +3155,7 @@ function addComment() {
   document.getElementById('commentInput').value = '';
   renderCommentList(job.comments);
   renderDay(); // update comment badge on the job card
-  // Send notifications — single users fetch, deduplicate by chatId so each Telegram account gets exactly one message
+  // Send notifications — in-app from here; Telegram recipients are resolved (and deduplicated) on the server
   const preview = text.slice(0, 200);
   const jobInfo = [
     job.address ? `📍 ${job.address}` : null,
@@ -3182,8 +3168,8 @@ function addComment() {
   if (sentNotifKeys.has(notifKey)) return;
   sentNotifKeys.add(notifKey);
   const notifBase = { type: 'comment', customer: job.customer || '', dayKey, jobIdx, fromName: authorName, preview, ts: notifTs, read: false };
+  sendTelegramForJobComment(dayKey, jobIdx, jobMsg);
   firebase.database().ref('users').once('value').then(snap => {
-    const sentTg = new Set();
     snap.forEach(child => {
       const u = child.val(); const uid = child.key;
       if (uid === authorUid) return;
@@ -3192,10 +3178,6 @@ function addComment() {
       else if (u.role === 'technician' && teamArr.includes(u.name)) isRecipient = true;
       if (!isRecipient) return;
       firebase.database().ref('notifications/' + uid + '/' + notifKey).set(notifBase).catch(() => {});
-      if (u.telegramChatId && !sentTg.has(u.telegramChatId)) {
-        sentTg.add(u.telegramChatId);
-        sendTelegram(u.telegramChatId, jobMsg);
-      }
     });
   }).catch(() => {});
   const ts = Date.now();
@@ -4605,13 +4587,27 @@ const FB_CONFIG = {
   messagingSenderId: "525138167935",
   appId: "1:525138167935:web:25e98bc7e98ca64704974a"
 };
+// Local testing only: http://localhost/?emulator=1 (or 127.0.0.1) uses the Firebase emulators and a demo project
+const USE_EMULATOR = ['localhost', '127.0.0.1'].includes(window.location.hostname) &&
+  new URLSearchParams(window.location.search).get('emulator') === '1';
+const FB_EMULATOR_CONFIG = {
+  apiKey: 'demo-key',
+  projectId: 'demo-service-schedule',
+  databaseURL: 'https://demo-service-schedule.firebaseio.com',
+  storageBucket: 'demo-service-schedule.appspot.com'
+};
 let fbReady = false;
 let fbRef = null;
 let fbStorage = null;
 
 function initFirebase() {
   try {
-    firebase.initializeApp(FB_CONFIG);
+    firebase.initializeApp(USE_EMULATOR ? FB_EMULATOR_CONFIG : FB_CONFIG);
+    if (USE_EMULATOR) {
+      firebase.auth().useEmulator('http://127.0.0.1:9099', { disableWarnings: true });
+      firebase.database().useEmulator('127.0.0.1', 9000);
+      firebase.app().functions('asia-southeast1').useEmulator('127.0.0.1', 5001);
+    }
     fbRef = firebase.database().ref('schedule');
     fbStorage = firebase.storage();
     fbReady = true;

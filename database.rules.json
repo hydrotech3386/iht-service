@@ -30,6 +30,10 @@
     "maintenanceContracts": {
       ".read": "auth != null",
       ".write": "auth != null"
+    },
+    "telegramThrottle": {
+      ".read": false,
+      ".write": false
     }
   }
 }
