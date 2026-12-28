@@ -1,0 +1,13 @@
+rules_version = '2';
+
+// Stopgap that needs no role claims: closes db-backups/ and anonymous access straight away.
+// Pending users can still open and change files in the app's folders until storage.rules replaces this.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /{folder}/{file=**} {
+      allow read, write: if request.auth != null
+        && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        && folder in ['job-photos', 'request-photos', 'request-files', 'job-files', 'videos'];
+    }
+  }
+}

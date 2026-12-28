@@ -1167,7 +1167,7 @@ function openTgSettings() {
     document.getElementById('tgSaveMsg').textContent = '';
     document.getElementById('tgFindMsg').textContent = '';
     document.getElementById('tgSettingsBg').classList.add('open');
-  });
+  }).catch(onReadError);
 }
 
 function findMyChatId() {
@@ -1285,29 +1285,104 @@ function registerUser() {
   if (!name || !email || !pass || !passConfirm) { errEl.textContent = 'Please fill all fields.'; return; }
   if (pass !== passConfirm) { errEl.textContent = 'Passwords do not match.'; return; }
   if (pass.length < 6) { errEl.textContent = 'Password must be at least 6 characters.'; return; }
+  if (registration === 'busy') return;
+  registration = 'busy'; // the auth listener waits until the record is saved
   firebase.auth().createUserWithEmailAndPassword(email, pass)
-    .then(cred => {
-      // First registered user automatically becomes admin
-      return firebase.database().ref('users').once('value').then(snap => {
-        const existing = snap.val() || {};
-        const isFirst = Object.keys(existing).filter(k => k !== cred.user.uid).length === 0;
-        const role = isFirst ? 'admin' : 'pending';
-        return firebase.database().ref('users/' + cred.user.uid).set({
-          name, email, role, createdAt: Date.now()
-        }).then(() => {
-          if (role === 'pending') {
-            sendTelegramToAdmins(`🆕 <b>New User Registration</b>\n👤 ${name}\n📧 ${email}\n⏳ Pending approval — go to Users to assign a role.`);
-          }
-        });
-      });
-    })
-    .catch(e => { document.getElementById('regError').textContent = getAuthError(e.code); });
+    .then(({ user }) => firebase.database().ref('users/' + user.uid).set({
+      name, email, role: 'pending', createdAt: Date.now()
+    }).then(() => {
+      registration = null;
+      sendTelegramToAdmins(`🆕 <b>New User Registration</b>\n👤 ${name}\n📧 ${email}\n⏳ Pending approval — go to Users to assign a role.`);
+      openSession(user);
+    }, e => {
+      // No record means no admin could ever approve the account, so undo it and let the user try again
+      console.warn('Registration record not saved:', e.code || e.message);
+      registration = 'failed'; // keeps the register card on screen while signing out
+      errEl.textContent = 'Your registration could not be saved. Please try again, or contact the administrator.';
+      return user.delete().catch(() => firebase.auth().signOut());
+    }))
+    .catch(e => { registration = null; errEl.textContent = getAuthError(e.code); });
+}
+
+// ---- Session: what a signed-in user gets to see ----
+const APPROVED_ROLES = ['admin', 'salesman', 'technician'];
+let registration = null;    // null | 'busy' | 'failed'
+let ownRecordRef = null;
+let sessionOpen = false;    // true while an approved user is in the app
+
+function onReadError(e) {
+  console.warn('Database access failed:', (e && (e.code || e.message)) || e);
+}
+
+// Follows the user's own record, so approval (or losing it) takes effect without a reload
+function openSession(user) {
+  currentUser = user;
+  if (ownRecordRef) ownRecordRef.off();
+  sessionOpen = false;
+  ownRecordRef = firebase.database().ref('users/' + user.uid);
+  ownRecordRef.on('value', snap => {
+    const userData = snap.val() || {};
+    const name = userData.name || user.email;
+    if (!APPROVED_ROLES.includes(userData.role)) { showPending(`Welcome, ${name}! Your account is waiting for admin approval.`); return; }
+    if (sessionOpen) return;
+    sessionOpen = true;
+    currentScheduleName = userData.scheduleName || '';
+    applyRole(userData.role);
+    document.getElementById('authOverlay').classList.remove('open');
+    updateUserInfo(name, userData.role);
+    setupFirebaseListener();
+    setupNotificationListener();
+    setupMaintenanceListener();
+    refreshRoleClaim(user, userData.role);
+  }, e => {
+    onReadError(e);
+    if (firebase.auth().currentUser === user) showPending('Your account could not be checked. Please sign out and try again.');
+  });
+}
+
+// Storage rules can't read the database, so they check a "role" claim in the sign-in token.
+// The server keeps the claim up to date; this fetches a new token when ours is behind.
+function refreshRoleClaim(user, role) {
+  user.getIdTokenResult()
+    .then(token => token.claims.role === role ? null
+      : callFunction('syncMyRole').then(() => user.getIdToken(true)))
+    .catch(e => console.warn('Role claim not refreshed:', e.code || e.message));
+}
+
+function stopDataListeners() {
+  if (fbRef) fbRef.off();
+  [fbReqRef, maxusRef, notifRef, maintRef].forEach(ref => { if (ref) ref.off(); });
+  fbReqRef = maxusRef = notifRef = maintRef = null;
+}
+
+// Not approved: only the pending card, with no app data loaded, cached or left in the page
+function showPending(message) {
+  sessionOpen = false;
+  stopDataListeners();
+  applyRole('view-only');
+  document.getElementById('authOverlay').classList.add('open');
+  document.getElementById('loginCard').style.display = 'none';
+  document.getElementById('registerCard').style.display = 'none';
+  document.getElementById('pendingCard').style.display = '';
+  document.getElementById('pendingMsg').textContent = message;
+  document.getElementById('userInfo').style.display = 'none';
+  document.getElementById('userName').textContent = '';
+  try {
+    Object.keys(localStorage).filter(k => k.startsWith('hydrotech_')).forEach(k => localStorage.removeItem(k));
+  } catch(e) {}
+  state = { weekStart: getMonday(new Date()), revNums: {}, members: [], salesmen: [], schedule: {}, tzMigrated: true };
+  maxusData = {};
+  maintContracts = {};
+  notifList = [];
+  document.querySelectorAll('.modal-bg.open, .lightbox.open').forEach(el => el.classList.remove('open'));
+  document.querySelectorAll('.modal-bg [id$="List"], .modal-bg [id$="Grid"], #searchResults, #historyList').forEach(el => { el.innerHTML = ''; });
+  try { render(); } catch(e) { console.error('Render error:', e); }
 }
 
 function logoutUser() {
-  if (fbRef) fbRef.off();
-  if (fbReqRef) { fbReqRef.off(); fbReqRef = null; }
-  if (notifRef) { notifRef.off(); notifRef = null; }
+  stopDataListeners();
+  if (ownRecordRef) { ownRecordRef.off(); ownRecordRef = null; }
+  sessionOpen = false;
   notifList = [];
   const nb = document.getElementById('btnNotif');
   if (nb) nb.style.display = 'none';
@@ -1345,10 +1420,6 @@ function applyRole(role) {
   else document.body.classList.add('view-only');
 }
 
-function fetchUserData(uid) {
-  return firebase.database().ref('users/' + uid).once('value').then(snap => snap.val() || {});
-}
-
 function updateUserInfo(name, role) {
   const info = document.getElementById('userInfo');
   info.style.display = 'flex';
@@ -1362,7 +1433,7 @@ function updateUserInfo(name, role) {
   if (currentUser) {
     firebase.database().ref('users/' + currentUser.uid + '/telegramChatId').once('value').then(snap => {
       document.querySelector('.btn-tg').classList.toggle('connected', !!snap.val());
-    });
+    }).catch(onReadError);
   }
 }
 
@@ -1412,7 +1483,7 @@ function setupFirebaseListener() {
     snap.forEach(child => { maxusData[child.key] = child.val(); });
     renderMaxusRow();
     if (document.getElementById('maxusBg').classList.contains('open')) renderMaxusList();
-  });
+  }, onReadError);
   // Live request badge for admin
   if (currentRole === 'admin') {
     fbReqRef = firebase.database().ref('requests');
@@ -1422,7 +1493,7 @@ function setupFirebaseListener() {
       const badge = document.getElementById('reqCount');
       badge.textContent = count;
       badge.style.display = count > 0 ? 'flex' : 'none';
-    });
+    }, onReadError);
   }
   // Live badge for salesman — their own pending requests
   if (currentRole === 'salesman' && currentUser) {
@@ -1436,7 +1507,7 @@ function setupFirebaseListener() {
       const badge = document.getElementById('reqCount');
       badge.textContent = count;
       badge.style.display = count > 0 ? 'flex' : 'none';
-    });
+    }, onReadError);
   }
   fbRef.on('value', snapshot => {
     try {
@@ -1541,7 +1612,7 @@ function editRequest(key) {
     document.getElementById('requestsBg').classList.remove('open');
     document.getElementById('svcReqBg').classList.add('open');
     setTimeout(() => document.getElementById('srCustomer').focus(), 100);
-  });
+  }).catch(onReadError);
 }
 
 function submitServiceRequest() {
@@ -1710,7 +1781,7 @@ function openAssign(key) {
     document.getElementById('requestsBg').classList.remove('open');
     document.getElementById('assignBg').classList.add('open');
     setTimeout(() => document.getElementById('assignDate').focus(), 100);
-  });
+  }).catch(onReadError);
 }
 
 function renderAssignMemberGrid(selected) {
@@ -1927,7 +1998,7 @@ function setupMaintenanceListener() {
     maintContracts = snap.val() || {};
     updateMaintBadge();
     if (document.getElementById('maintBg').classList.contains('open')) renderMaintenance();
-  });
+  }, onReadError);
 }
 
 function addMonthsISO(iso, months) {
@@ -2301,7 +2372,9 @@ function init() {
   if (!fbReady) { setSyncStatus('offline'); return; }
 
   firebase.auth().onAuthStateChanged(user => {
+    if (registration === 'busy') return; // registerUser() carries on once the record is saved
     if (!user) {
+      if (registration === 'failed') { registration = null; return; } // its error is on the register card
       applyRole('view-only');
       document.getElementById('authOverlay').classList.add('open');
       showLogin();
@@ -2313,27 +2386,7 @@ function init() {
       firebase.auth().signOut();
       return;
     }
-    currentUser = user;
-    fetchUserData(user.uid).then(userData => {
-      const role = userData.role || 'pending';
-      const name = userData.name || user.email;
-      currentScheduleName = userData.scheduleName || '';
-      if (role === 'pending') {
-        applyRole('view-only');
-        document.getElementById('loginCard').style.display = 'none';
-        document.getElementById('registerCard').style.display = 'none';
-        document.getElementById('pendingCard').style.display = '';
-        document.getElementById('pendingMsg').textContent = `Welcome, ${name}! Your account is waiting for admin approval.`;
-        document.getElementById('authOverlay').classList.add('open');
-      } else {
-        applyRole(role);
-        document.getElementById('authOverlay').classList.remove('open');
-        updateUserInfo(name, role);
-        setupFirebaseListener();
-        setupNotificationListener();
-        setupMaintenanceListener();
-      }
-    });
+    openSession(user);
   });
 }
 
@@ -3631,7 +3684,7 @@ function openPhotosForRequest(reqKey) {
     renderPhotoGrid(r.photos || []);
     document.getElementById('requestsBg').classList.remove('open');
     document.getElementById('photoBg').classList.add('open');
-  });
+  }).catch(onReadError);
 }
 
 function canDeletePhoto(p) {
@@ -3858,7 +3911,7 @@ function openFilesForRequest(reqKey) {
     renderFileList(r.files || []);
     document.getElementById('requestsBg').classList.remove('open');
     document.getElementById('filesBg').classList.add('open');
-  });
+  }).catch(onReadError);
 }
 
 function closeFilesBg() {
@@ -4574,6 +4627,7 @@ function initFirebase() {
     }
     fbRef = firebase.database().ref('schedule');
     fbStorage = firebase.storage();
+    if (USE_EMULATOR) fbStorage.useEmulator('127.0.0.1', 9199);
     fbReady = true;
   } catch(e) { console.warn('Firebase init failed', e); }
 }
@@ -5131,7 +5185,7 @@ function setupNotificationListener() {
     });
     updateNotifBadge();
     if (document.getElementById('notifBg').classList.contains('open')) renderNotifications();
-  });
+  }, onReadError);
 }
 
 function updateNotifBadge() {

@@ -1,0 +1,27 @@
+rules_version = '2';
+
+// Storage rules cannot read the Realtime Database, where roles live. They check the "role" claim that
+// syncRoleClaim / syncMyRole (functions/index.js) copy from users/<uid>/role into the sign-in token.
+// Deploy these only after the claims are in place: see "Deploying" in README.md.
+service firebase.storage {
+  match /b/{bucket}/o {
+    function role() {
+      return request.auth != null && request.auth.token.firebase.sign_in_provider != 'anonymous'
+        ? request.auth.token.get('role', '') : '';
+    }
+    function approved() {
+      return role() in ['admin', 'salesman', 'technician'];
+    }
+
+    match /job-photos/{file=**} {
+      allow get, write: if approved();
+      allow list: if role() == 'admin';   // photo recovery
+    }
+    match /request-photos/{file=**} { allow get, write: if approved(); }
+    match /request-files/{file=**}  { allow get, write: if approved(); }
+    match /job-files/{file=**}      { allow get, write: if approved(); }
+    match /videos/{file=**}         { allow get, write: if approved(); }
+
+    // Everything else is closed, including db-backups/ (written by scheduledBackup, which bypasses rules)
+  }
+}

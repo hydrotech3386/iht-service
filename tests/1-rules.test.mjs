@@ -23,7 +23,7 @@ for (const [label, signIn] of [['anonymous', signUpAnonymous], ['signed-out', as
       'maxus/x', 'maintenanceContracts/x', `telegramThrottle/${uid}`, 'invoices/x', 'invoiceUsers/x']) await denied(who, 'PUT', path, { a: 1 });
     await denied(who, 'PUT', `users/${uid}`, newRecord('pending'));
     await denied(who, 'DELETE', own(users.tech));
-    // Not even the first-user bootstrap
+    // Not even on an empty users node
     await db('DELETE', 'users');
     await denied(who, 'PUT', `users/${uid}`, newRecord('admin'));
   });
@@ -44,8 +44,44 @@ test('staff keep their access to the app paths', async () => {
   }
 });
 
-test('pending user can read their own record', async () => {
-  await allowed(users.pending, 'GET', own(users.pending));
+const APP_PATHS = () => ['schedule', `schedule/schedule/${dayKey}`, 'users', own(users.admin), 'requests', 'maxus', 'maintenanceContracts',
+  `notifications/${users.admin.uid}`, `telegramThrottle/${users.admin.uid}`];
+
+test('pending user: own record only, and read-only', async () => {
+  const who = users.pending;
+  await allowed(who, 'GET', own(who));
+  for (const path of [...APP_PATHS(), `notifications/${who.uid}`]) await denied(who, 'GET', path);
+  for (const path of ['schedule/x', 'requests/x', 'maxus/x', 'maintenanceContracts/x', `notifications/${who.uid}/x`,
+    `notifications/${users.admin.uid}/x`]) await denied(who, 'PUT', path, { a: 1 });
+  await denied(who, 'PUT', `${own(who)}/name`, 'New Name');
+  await denied(who, 'PATCH', own(who), { telegramChatId: '700000001' });
+  await denied(who, 'PUT', own(who), newRecord('pending'));
+  await denied(who, 'DELETE', own(who));
+});
+
+test('signed-in user without a record: may only create a pending one', async () => {
+  const who = await signUpEmail('nobody@example.com');
+  await allowed(who, 'GET', own(who));
+  for (const path of [...APP_PATHS(), `notifications/${who.uid}`]) await denied(who, 'GET', path);
+  for (const path of ['schedule/x', 'requests/x', 'maxus/x', 'maintenanceContracts/x', `notifications/${who.uid}/x`]) {
+    await denied(who, 'PUT', path, { a: 1 });
+  }
+  await denied(who, 'PUT', own(users.tech), newRecord('pending'));
+  await allowed(who, 'PUT', own(who), newRecord('pending'));
+  await denied(who, 'GET', 'schedule');
+});
+
+test('a role outside the approved list gives no access', async () => {
+  for (const path of APP_PATHS()) await denied(users.odd, 'GET', path);
+  await denied(users.odd, 'PUT', 'schedule/x', { a: 1 });
+  await denied(users.odd, 'PUT', `${own(users.odd)}/name`, 'New Name');
+});
+
+test('approval opens access, and losing it closes access', async () => {
+  await allowed(users.admin, 'PUT', `${own(users.pending)}/role`, 'technician');
+  await allowed(users.pending, 'GET', 'schedule');
+  await allowed(users.admin, 'PUT', `${own(users.pending)}/role`, 'pending');
+  await denied(users.pending, 'GET', 'schedule');
 });
 
 test('nobody but an admin can change a role', async () => {
@@ -88,6 +124,8 @@ test('registration: pending only while other users exist', async () => {
   const nico = await signUpEmail('nico@example.com');
   for (const role of ['admin', 'salesman', 'technician', 'other', null]) await denied(nico, 'PUT', own(nico), newRecord(role));
   await denied(nico, 'PUT', own(nico), newRecord('pending', { scheduleName: 'Sam Sales' }));
+  await denied(nico, 'PUT', own(nico), newRecord('pending', { telegramChatId: '700000001' }));
+  await denied(nico, 'PUT', own(nico), newRecord('pending', { extra: true }));
   await denied(nico, 'PUT', own(nico), newRecord('pending', { name: { a: 1 } }));
   await denied(nico, 'PUT', own(nico), newRecord('pending', { email: 5 }));
   await denied(nico, 'PUT', 'users/someone-else', newRecord('pending'));
@@ -95,18 +133,15 @@ test('registration: pending only while other users exist', async () => {
   await denied(nico, 'PUT', own(nico), newRecord('admin'));
 });
 
-test('registration: the first user may be admin, the second may not', async () => {
+test('registration: nobody can claim admin, even on an empty users node', async () => {
   await db('DELETE', 'users');
   const first = await signUpEmail('first@example.com');
-  const second = await signUpEmail('second@example.com');
-  await denied(first, 'PUT', own(first), newRecord('salesman'));
-  await denied(first, 'PUT', own(second), newRecord('admin'));
-  await allowed(first, 'PUT', own(first), newRecord('admin'));
-  await denied(second, 'PUT', own(second), newRecord('admin'));
+  for (const role of ['admin', 'salesman', 'technician']) await denied(first, 'PUT', own(first), newRecord(role));
+  await allowed(first, 'PUT', own(first), newRecord('pending'));
 });
 
 test('self name and Telegram chat ID edits work', async () => {
-  for (const who of [users.pending, users.salesman, users.tech, users.admin]) {
+  for (const who of [users.salesman, users.tech, users.admin]) {
     await allowed(who, 'PUT', `${own(who)}/name`, 'New Name');
     await allowed(who, 'PATCH', own(who), { telegramChatId: '700000001' });
     const record = await db('GET', own(who));

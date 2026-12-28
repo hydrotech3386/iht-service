@@ -65,6 +65,43 @@ async function signUp(payload) {
 export const signUpAnonymous = () => signUp({});
 export const signUpEmail = email => signUp({ email, password: PASSWORD });
 
+// A new ID token, once the functions have brought the account's role claim to the expected value
+export async function freshToken({ email }, expectedRole) {
+  let idToken;
+  await waitFor(async () => {
+    const res = await fetch(`${AUTH}/identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=demo-key`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, password: PASSWORD, returnSecureToken: true }),
+    });
+    ({ idToken } = await res.json());
+    return JSON.parse(Buffer.from(idToken.split('.')[1], 'base64url')).role === expectedRole;
+  }, `role claim ${expectedRole} for ${email}`);
+  return idToken;
+}
+
+// Storage as a client, so storage.rules apply. Resolves to the HTTP status.
+const BUCKET = `http://127.0.0.1:9199/v0/b/${PROJECT}.appspot.com/o`;
+export async function storageAs(idToken, action, file) {
+  const headers = idToken ? { Authorization: `Firebase ${idToken}` } : {};
+  const object = `${BUCKET}/${encodeURIComponent(file)}`;
+  const res = await {
+    upload: () => fetch(`${BUCKET}?name=${encodeURIComponent(file)}`, { method: 'POST', headers: { ...headers, 'Content-Type': 'image/jpeg' }, body: 'synthetic' }),
+    metadata: () => fetch(object, { headers }),
+    download: () => fetch(`${object}?alt=media`, { headers }),
+    delete: () => fetch(object, { method: 'DELETE', headers }),
+    list: () => fetch(`${BUCKET}?prefix=${encodeURIComponent(file)}&delimiter=%2F`, { headers }),
+  }[action]();
+  await res.arrayBuffer();
+  return res.status;
+}
+export async function setStorageRules(name) {
+  const res = await fetch('http://127.0.0.1:9199/internal/setRules', {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ rules: { files: [{ name, content: await readFile(path.join(ROOT, name), 'utf8') }] } }),
+  });
+  if (!res.ok) throw new Error(`storage rules: ${res.status} ${await res.text()}`);
+}
+
 // Calls a callable function. Returns { result } or { error: 'STATUS' }.
 export async function call(name, data, idToken) {
   const res = await fetch(`http://127.0.0.1:5001/${PROJECT}/asia-southeast1/${name}`, {
@@ -80,6 +117,14 @@ export function isoToday() {
   const d = new Date();
   if (d.getDay() === 0) d.setDate(d.getDate() + 1); // the app shows Monday–Saturday
   return [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-');
+}
+
+// The CLI loads the rules into another namespace, so the tests load them into this one
+export async function setDatabaseRules(rules) {
+  const res = await fetch(`http://127.0.0.1:9000/.settings/rules.json?ns=${NS}`, {
+    method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: rules ?? await readFile(path.join(ROOT, 'database.rules.json')),
+  });
+  if (!res.ok) throw new Error(`rules: ${res.status} ${await res.text()}`);
 }
 
 // Synthetic users and one job. Two technicians share a Telegram account to exercise the dedupe.
@@ -104,11 +149,7 @@ export async function seed() {
     users[key] = { ...(await signUpEmail(email)), email, ...person };
     records[users[key].uid] = { ...person, email, createdAt: 1 };
   }
-  // The CLI loads the rules into another namespace, so load them into this one as well
-  const rules = await fetch(`http://127.0.0.1:9000/.settings/rules.json?ns=${NS}`, {
-    method: 'PUT', headers: { Authorization: 'Bearer owner' }, body: await readFile(path.join(ROOT, 'database.rules.json')),
-  });
-  if (!rules.ok) throw new Error(`rules: ${rules.status}`);
+  await setDatabaseRules();
   const dayKey = isoToday();
   await db('PUT', '', {
     users: records,
