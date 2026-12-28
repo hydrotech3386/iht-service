@@ -1,35 +1,47 @@
 {
   "rules": {
     "schedule": {
-      ".read": "auth != null",
-      ".write": "auth != null"
+      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'",
+      ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'"
     },
     "users": {
-      ".read": "auth != null",
+      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'",
       "$uid": {
-        ".write": "$uid === auth.uid || root.child('users').child(auth.uid).child('role').val() === 'admin'"
+        ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && (root.child('users').child(auth.uid).child('role').val() === 'admin' || ($uid === auth.uid && ((!data.exists() && !newData.child('scheduleName').exists() && newData.hasChildren(['name', 'email', 'role', 'createdAt']) && (newData.child('role').val() === 'pending' || (newData.child('role').val() === 'admin' && !root.child('users').exists()))) || (data.exists() && newData.exists() && newData.child('role').val() === data.child('role').val() && newData.child('scheduleName').val() === data.child('scheduleName').val()))))",
+        "name": {
+          ".validate": "newData.isString()"
+        },
+        "email": {
+          ".validate": "newData.isString()"
+        },
+        "role": {
+          ".validate": "newData.isString() && newData.val().matches(/^(pending|technician|salesman|admin)$/)"
+        },
+        "createdAt": {
+          ".validate": "newData.isNumber()"
+        }
       }
     },
     "requests": {
-      ".read": "auth != null",
-      ".write": "auth != null"
+      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'",
+      ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'"
     },
     "notifications": {
       "$uid": {
-        ".read": "$uid === auth.uid",
-        ".write": "auth != null",
+        ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && $uid === auth.uid",
+        ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'",
         ".indexOn": [
           "ts"
         ]
       }
     },
     "maxus": {
-      ".read": "auth != null",
-      ".write": "auth != null"
+      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'",
+      ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'"
     },
     "maintenanceContracts": {
-      ".read": "auth != null",
-      ".write": "auth != null"
+      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'",
+      ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'"
     },
     "telegramThrottle": {
       ".read": false,

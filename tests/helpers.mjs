@@ -47,9 +47,9 @@ export async function db(method, dbPath, value) {
   if (!res.ok) throw new Error(`db ${method} ${dbPath}: ${res.status}`);
   return res.json();
 }
-// Database access as a client, so the security rules apply
+// Database access as a client, so the security rules apply. No idToken = signed out.
 export function dbAs(idToken, method, dbPath, value) {
-  return fetch(`http://127.0.0.1:9000/${dbPath}.json?ns=${NS}&auth=${idToken}`, {
+  return fetch(`http://127.0.0.1:9000/${dbPath}.json?ns=${NS}${idToken ? `&auth=${idToken}` : ''}`, {
     method, body: value === undefined ? undefined : JSON.stringify(value),
   });
 }

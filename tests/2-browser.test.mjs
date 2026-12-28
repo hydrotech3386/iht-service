@@ -61,6 +61,16 @@ async function login(who, viewport) {
   await page.waitForFunction(() => currentUser && currentRole !== 'view-only' && !document.getElementById('authOverlay').classList.contains('open'));
   await page.waitForFunction(day => getDayData(day).jobs.length > 0, dayKey);
 }
+async function register(name, email) {
+  await open();
+  await page.waitForSelector('#authOverlay.open'); // the auth listener shows the login card first
+  await page.evaluate(() => showRegister());
+  await page.fill('#regName', name);
+  await page.fill('#regEmail', email);
+  await page.fill('#regPass', PASSWORD);
+  await page.fill('#regPassConfirm', PASSWORD);
+  await page.evaluate(() => registerUser());
+}
 async function newRequest(customer) {
   await page.click('.btn-request');
   await page.fill('#srCustomer', customer);
@@ -148,16 +158,10 @@ test('date change request, cancellation notice and IB comment reach the right pe
 });
 
 test('registration by a new (pending) user tells the admins', async () => {
-  await open();
-  await page.waitForSelector('#authOverlay.open'); // the auth listener shows the login card first
-  await page.evaluate(() => showRegister());
-  await page.fill('#regName', 'Nico New');
-  await page.fill('#regEmail', 'nico@example.com');
-  await page.fill('#regPass', PASSWORD);
-  await page.fill('#regPassConfirm', PASSWORD);
-  await page.evaluate(() => registerUser());
+  await register('Nico New', 'nico@example.com');
   await waitFor(() => stub.sent.length === 2, 'registration messages');
   assert.deepEqual(stub.chats(), ['1001', '1002']);
+  assert.equal(Object.values(await db('GET', 'users')).find(u => u.email === 'nico@example.com').role, 'pending');
   assert.match(stub.sent[0].text, /New User Registration.*Nico New.*nico@example\.com/s);
 });
 
@@ -181,16 +185,82 @@ test('Find My Chat ID: found, none, connection failed', async () => {
   assert.deepEqual(telegramRequests, []);
 });
 
-test('view-only visitor: a comment sends no Telegram', async () => {
-  await open('?view&emulator=1&xmas=0');
-  await page.waitForFunction(day => getDayData(day).jobs.length > 0, dayKey);
-  await page.evaluate(day => openComments(day, 0), dayKey);
-  await page.fill('#commentInput', 'Anonymous synthetic comment');
-  await page.evaluate(() => addComment());
-  await waitFor(async () => await db('GET', `schedule/schedule/${dayKey}/jobs/0/comments`), 'saved comment');
-  await page.waitForTimeout(500);
-  assert.deepEqual(calls, []);
-  assert.equal(stub.requests, 0);
+test('?view shows only the login screen and does not sign in', async () => {
+  for (const [viewport, suffix] of [[PHONE, ''], [DESKTOP, '-desktop']]) {
+    await open('?view&emulator=1&xmas=0', viewport);
+    const signUps = [];
+    page.on('request', r => { if (r.url().includes('accounts:signUp')) signUps.push(r.url()); });
+    await page.reload(); // so the listener sees the whole page load
+    await page.waitForSelector('#authOverlay.open');
+    await page.waitForTimeout(500);
+    assert.ok(await page.locator('#loginCard').isVisible());
+    assert.equal(await page.evaluate(() => firebase.auth().currentUser), null);
+    assert.deepEqual(signUps, []);
+    assert.doesNotMatch(await page.evaluate(() => document.body.textContent), /VIEW ONLY/);
+    await shot(`login-no-view-only${suffix}.png`);
+  }
+});
+
+test('a leftover anonymous session is signed out and its cached schedule dropped', async () => {
+  await open();
+  await page.waitForSelector('#authOverlay.open');
+  await page.evaluate(async () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ schedule: {}, tzMigrated: true }));
+    await firebase.auth().signInAnonymously();
+  });
+  await page.waitForFunction(() => firebase.auth().currentUser === null);
+  assert.equal(await page.evaluate(() => localStorage.getItem(STORAGE_KEY)), null);
+  assert.ok(await page.locator('#loginCard').isVisible());
+});
+
+test('first registration on an empty users node becomes admin', async () => {
+  await db('DELETE', 'users');
+  await register('Fran First', 'fran@example.com');
+  await waitFor(async () => await db('GET', 'users'), 'users record');
+  const [record] = Object.values(await db('GET', 'users'));
+  assert.equal(record.role, 'admin');
+  assert.equal(record.email, 'fran@example.com');
+});
+
+test('Manage Users: approve, set schedule name, delete', async () => {
+  await db('DELETE', `users/${users.odd.uid}`);
+  const row = who => page.locator('.user-row', { hasText: who.email });
+  const record = who => db('GET', `users/${who.uid}`);
+  for (const [viewport, suffix] of [[DESKTOP, '-desktop'], [PHONE, '']]) {
+    await login(users.admin, viewport);
+    await page.evaluate(() => openManageUsers());
+    await row(users.pending).waitFor();
+    await shot(`admin-role-edit${suffix}.png`);
+  }
+  await row(users.pending).locator('.user-row-role').selectOption('salesman');
+  await waitFor(async () => (await record(users.pending)).role === 'salesman', 'approved role');
+  await row(users.pending).locator('.sched-name-sel').selectOption('Sam Sales');
+  await waitFor(async () => (await record(users.pending)).scheduleName === 'Sam Sales', 'schedule name');
+  await row(users.techOther).locator('button').click();
+  await waitFor(async () => await record(users.techOther) === null, 'deleted user');
+
+  // An admin lowering their own role, with a schedule name to clear
+  await db('PATCH', `users/${users.admin.uid}`, { scheduleName: 'Alex' });
+  await row(users.admin).locator('.user-row-role').selectOption('technician');
+  await waitFor(async () => (await record(users.admin)).role === 'technician', 'own role');
+  assert.equal((await record(users.admin)).scheduleName, undefined);
+  assert.ok(!dialogs.some(d => /failed/i.test(d)), dialogs.join());
+});
+
+test('staff can edit their own name and save a Telegram chat ID', async () => {
+  await login(users.tech);
+  await page.click('#userName');
+  await page.keyboard.press('Control+A');
+  await page.keyboard.type('Terry Renamed');
+  await page.keyboard.press('Enter');
+  await page.click('.btn-tg');
+  await page.waitForSelector('#tgSettingsBg.open');
+  await page.fill('#tgChatIdInput', '700000009');
+  await page.click('#tgSettingsBg .btn-confirm');
+  await page.waitForFunction(() => /Connected/.test(document.getElementById('tgSaveMsg').textContent));
+  await waitFor(async () => (await db('GET', `users/${users.tech.uid}/name`)) === 'Terry Renamed', 'new name');
+  assert.equal(await db('GET', `users/${users.tech.uid}/telegramChatId`), '700000009');
+  assert.deepEqual(dialogs, []);
 });
 
 test('the emulators are used only on localhost with ?emulator=1', async () => {
