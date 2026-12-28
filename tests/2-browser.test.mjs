@@ -6,7 +6,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { readFile, writeFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
-import { ROOT, PASSWORD, startTelegramStub, seed, db, waitFor } from './helpers.mjs';
+import { ROOT, PASSWORD, startTelegramStub, seed, db, setDatabaseRules, waitFor } from './helpers.mjs';
 
 const SHOTS = process.env.SCREENSHOT_DIR;
 const PHONE = { width: 390, height: 844 };
@@ -53,16 +53,23 @@ async function open(query = '?emulator=1&xmas=0', viewport = PHONE) {
   });
   await page.goto(base + query);
 }
-async function login(who, viewport) {
-  await open(undefined, viewport);
+async function signIn(who) {
+  await page.waitForSelector('#loginCard', { state: 'visible' });
   await page.fill('#loginEmail', who.email);
   await page.fill('#loginPass', PASSWORD);
   await page.evaluate(() => loginUser());
+}
+async function login(who, viewport) {
+  await open(undefined, viewport);
+  await signIn(who);
   await page.waitForFunction(() => currentUser && currentRole !== 'view-only' && !document.getElementById('authOverlay').classList.contains('open'));
   await page.waitForFunction(day => getDayData(day).jobs.length > 0, dayKey);
 }
 async function register(name, email) {
   await open();
+  await fillRegistration(name, email);
+}
+async function fillRegistration(name, email) {
   await page.waitForSelector('#authOverlay.open'); // the auth listener shows the login card first
   await page.evaluate(() => showRegister());
   await page.fill('#regName', name);
@@ -213,13 +220,133 @@ test('a leftover anonymous session is signed out and its cached schedule dropped
   assert.ok(await page.locator('#loginCard').isVisible());
 });
 
-test('first registration on an empty users node becomes admin', async () => {
+const pendingShown = () => page.locator('#pendingCard').isVisible();
+// Nothing from the schedule in the page, in memory or in the browser's storage
+async function assertNoAppData() {
+  const found = await page.evaluate(() => ({
+    html: document.body.innerText + document.body.textContent.replace(/<script[^]*/, ''),
+    days: Object.values(state.schedule).filter(d => (d.jobs || []).length).length,
+    stored: JSON.stringify(localStorage),
+    listeners: [fbReqRef, maxusRef, notifRef, maintRef].filter(Boolean).length,
+  }));
+  for (const text of ['Example Customer', '1 Example Street', 'Terry Tech', 'Sam Sales']) {
+    assert.ok(!found.html.includes(text), `${text} is in the page`);
+    assert.ok(!found.stored.includes(text), `${text} is in localStorage`);
+  }
+  assert.deepEqual([found.days, found.listeners], [0, 0]);
+}
+// Every database path the page asks for, from the SDK's websocket
+function watchReads() {
+  const paths = [];
+  page.on('websocket', ws => ws.on('framesent', f => {
+    for (const m of String(f.payload).matchAll(/"a":"[qg]","b":\{"p":"([^"]*)"/g)) paths.push(m[1]);
+  }));
+  return paths;
+}
+
+test('registration makes a pending record without reading other data, even as the first user', async () => {
   await db('DELETE', 'users');
-  await register('Fran First', 'fran@example.com');
-  await waitFor(async () => await db('GET', 'users'), 'users record');
-  const [record] = Object.values(await db('GET', 'users'));
-  assert.equal(record.role, 'admin');
-  assert.equal(record.email, 'fran@example.com');
+  await open();
+  const reads = watchReads();
+  await page.reload();
+  await fillRegistration('Fran First', 'fran@example.com');
+  await page.waitForSelector('#pendingCard', { state: 'visible' });
+  const [[uid, record]] = Object.entries(await db('GET', 'users'));
+  assert.deepEqual([record.name, record.email, record.role], ['Fran First', 'fran@example.com', 'pending']);
+  assert.match(await page.textContent('#pendingMsg'), /Fran First.*waiting for admin approval/);
+  await page.waitForTimeout(500);
+  assert.deepEqual([...new Set(reads)], [`/users/${uid}`]);
+  await assertNoAppData();
+});
+
+test('failed registration shows an error and can be retried', async () => {
+  await setDatabaseRules('{"rules":{".read":false,".write":false}}');
+  await register('Nico New', 'nico@example.com');
+  await page.waitForFunction(() => /could not be saved/.test(document.getElementById('regError').textContent));
+  await page.waitForFunction(() => firebase.auth().currentUser === null);
+  await page.waitForTimeout(300);
+  assert.ok(await page.locator('#registerCard').isVisible());
+  assert.equal(stub.requests, 0);
+  await setDatabaseRules();
+  await page.evaluate(() => registerUser());
+  await page.waitForSelector('#pendingCard', { state: 'visible' });
+  assert.equal(await page.textContent('#regError'), '');
+});
+
+test('pending user: only the pending card, cached schedule removed, then approved live', async () => {
+  for (const [viewport, suffix] of [[DESKTOP, '-desktop'], [PHONE, '']]) {
+    await login(users.salesman, viewport); // leaves a cached schedule in this browser
+    assert.ok(await page.evaluate(() => localStorage.getItem(STORAGE_KEY)));
+    await page.evaluate(() => logoutUser());
+    await page.waitForFunction(() => !currentUser);
+    const reads = watchReads();
+    await signIn(users.pending);
+    await page.waitForSelector('#pendingCard', { state: 'visible' });
+    await assertNoAppData();
+    await shot(`pending-screen${suffix}.png`);
+    await page.reload();
+    await page.waitForSelector('#pendingCard', { state: 'visible' });
+    await assertNoAppData();
+    assert.deepEqual([...new Set(reads)], [`/users/${users.pending.uid}`]);
+  }
+  await db('PUT', `users/${users.pending.uid}/role`, 'technician');
+  await page.waitForFunction(() => currentRole === 'technician' && !document.getElementById('authOverlay').classList.contains('open'));
+  await page.waitForFunction(day => getDayData(day).jobs.length === 1, dayKey);
+
+  // ...and back out again
+  await db('PUT', `users/${users.pending.uid}/role`, 'pending');
+  await page.waitForSelector('#pendingCard', { state: 'visible' });
+  await assertNoAppData();
+  await page.click('#pendingCard button');
+  await page.waitForSelector('#loginCard', { state: 'visible' });
+});
+
+test('signed-in user without a record sees only the pending card', async () => {
+  await db('DELETE', `users/${users.techOther.uid}`);
+  await open();
+  await signIn(users.techOther);
+  await page.waitForSelector('#pendingCard', { state: 'visible' });
+  assert.match(await page.textContent('#pendingMsg'), /waiting for admin approval/);
+  await assertNoAppData();
+});
+
+test('admin sees the waiting user, technician sees the schedule', async () => {
+  await db('DELETE', `users/${users.odd.uid}`);
+  for (const [viewport, suffix] of [[DESKTOP, '-desktop'], [PHONE, '']]) {
+    await login(users.admin, viewport);
+    await page.evaluate(() => openManageUsers());
+    const row = page.locator('.user-row', { hasText: users.pending.email });
+    await row.waitFor();
+    assert.equal(await row.locator('.user-row-role').inputValue(), 'pending');
+    await shot(`pending-admin-view${suffix}.png`);
+    await login(users.tech, viewport);
+    assert.equal(await pendingShown(), false);
+    assert.ok(await page.getByText('Example Customer').first().isVisible());
+    await shot(`pending-technician-view${suffix}.png`);
+  }
+});
+
+test('photo upload, download link and delete work through the page for each role', async () => {
+  for (const [who, role] of [[users.admin, 'admin'], [users.salesman, 'salesman'], [users.tech, 'technician']]) {
+    await login(who);
+    // The page refreshes its token by itself until the claim is there
+    await waitFor(() => page.evaluate(async r => (await firebase.auth().currentUser.getIdTokenResult()).claims.role === r, role), 'role claim in the page');
+    const url = await page.evaluate(async r => {
+      const ref = fbStorage.ref(`job-photos/2030-01-02_0/${r}.jpg`);
+      await ref.put(new Blob(['synthetic'], { type: 'image/jpeg' }));
+      return ref.getDownloadURL();
+    }, role);
+    // The link carries its own token: it opens with no sign-in at all, whatever the rules say
+    assert.match(url, /[?&]token=/);
+    assert.equal((await fetch(url)).status, 200);
+    assert.equal((await fetch(url.replace(/&token=[^&]*/, ''))).status, 403);
+    if (role === 'admin') {
+      const listed = await page.evaluate(async () => (await fbStorage.ref('job-photos').listAll()).prefixes.map(p => p.name));
+      assert.deepEqual(listed, ['2030-01-02_0']);
+    }
+    await page.evaluate(r => fbStorage.ref(`job-photos/2030-01-02_0/${r}.jpg`).delete(), role);
+    assert.notEqual((await fetch(url)).status, 200);
+  }
 });
 
 test('Manage Users: approve, set schedule name, delete', async () => {

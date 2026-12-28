@@ -1,4 +1,4 @@
-// Runs the suite inside the Auth, Database and Functions emulators (demo project, Telegram stubbed).
+// Runs the suite inside the Auth, Database, Functions and Storage emulators (demo project, Telegram stubbed).
 import { spawn } from 'node:child_process';
 import { createWriteStream, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,7 +11,7 @@ const logFile = path.join(tmp, 'emulators.log');
 const log = createWriteStream(logFile, { flags: 'a' });
 
 const child = spawn(process.env.FIREBASE_BIN || 'firebase', [
-  'emulators:exec', '--project', 'demo-service-schedule', '--only', 'auth,database,functions',
+  'emulators:exec', '--project', 'demo-service-schedule', '--only', 'auth,database,functions,storage',
   'node --test --test-concurrency=1 --test-reporter=spec "tests/*.test.mjs"',
 ], {
   cwd: root,

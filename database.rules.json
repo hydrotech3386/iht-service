@@ -1,13 +1,14 @@
 {
   "rules": {
     "schedule": {
-      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'",
-      ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'"
+      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('users').child(auth.uid).child('role').val().matches(/^(admin|salesman|technician)$/)",
+      ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('users').child(auth.uid).child('role').val().matches(/^(admin|salesman|technician)$/)"
     },
     "users": {
-      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'",
+      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('users').child(auth.uid).child('role').val().matches(/^(admin|salesman|technician)$/)",
       "$uid": {
-        ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && (root.child('users').child(auth.uid).child('role').val() === 'admin' || ($uid === auth.uid && ((!data.exists() && !newData.child('scheduleName').exists() && newData.hasChildren(['name', 'email', 'role', 'createdAt']) && (newData.child('role').val() === 'pending' || (newData.child('role').val() === 'admin' && !root.child('users').exists()))) || (data.exists() && newData.exists() && newData.child('role').val() === data.child('role').val() && newData.child('scheduleName').val() === data.child('scheduleName').val()))))",
+        ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && $uid === auth.uid",
+        ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && (root.child('users').child(auth.uid).child('role').val() === 'admin' || ($uid === auth.uid && ((!data.exists() && newData.hasChildren(['name', 'email', 'role', 'createdAt']) && newData.child('role').val() === 'pending' && !newData.child('scheduleName').exists() && !newData.child('telegramChatId').exists()) || (data.exists() && data.child('role').val().matches(/^(admin|salesman|technician)$/) && newData.exists() && newData.child('role').val() === data.child('role').val() && newData.child('scheduleName').val() === data.child('scheduleName').val()))))",
         "name": {
           ".validate": "newData.isString()"
         },
@@ -19,29 +20,38 @@
         },
         "createdAt": {
           ".validate": "newData.isNumber()"
+        },
+        "scheduleName": {
+          ".validate": true
+        },
+        "telegramChatId": {
+          ".validate": true
+        },
+        "$other": {
+          ".validate": "data.parent().exists()"
         }
       }
     },
     "requests": {
-      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'",
-      ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'"
+      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('users').child(auth.uid).child('role').val().matches(/^(admin|salesman|technician)$/)",
+      ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('users').child(auth.uid).child('role').val().matches(/^(admin|salesman|technician)$/)"
     },
     "notifications": {
       "$uid": {
-        ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && $uid === auth.uid",
-        ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'",
+        ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('users').child(auth.uid).child('role').val().matches(/^(admin|salesman|technician)$/) && $uid === auth.uid",
+        ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('users').child(auth.uid).child('role').val().matches(/^(admin|salesman|technician)$/)",
         ".indexOn": [
           "ts"
         ]
       }
     },
     "maxus": {
-      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'",
-      ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'"
+      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('users').child(auth.uid).child('role').val().matches(/^(admin|salesman|technician)$/)",
+      ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('users').child(auth.uid).child('role').val().matches(/^(admin|salesman|technician)$/)"
     },
     "maintenanceContracts": {
-      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'",
-      ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous'"
+      ".read": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('users').child(auth.uid).child('role').val().matches(/^(admin|salesman|technician)$/)",
+      ".write": "auth != null && auth.token.firebase.sign_in_provider != 'anonymous' && root.child('users').child(auth.uid).child('role').val().matches(/^(admin|salesman|technician)$/)"
     },
     "telegramThrottle": {
       ".read": false,

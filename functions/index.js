@@ -1,6 +1,8 @@
 const { onSchedule } = require('firebase-functions/v2/scheduler');
 const { onCall, HttpsError } = require('firebase-functions/v2/https');
+const { onValueWritten } = require('firebase-functions/v2/database');
 const { initializeApp } = require('firebase-admin/app');
+const { getAuth } = require('firebase-admin/auth');
 const { getDatabase } = require('firebase-admin/database');
 const { getStorage } = require('firebase-admin/storage');
 const { promisify } = require('util');
@@ -352,4 +354,43 @@ exports.telegramFindMyChatId = onCall(CALLABLE_OPTIONS, async request => {
     .filter(m => m && m.chat && m.chat.type === 'private' && now - m.date <= TG_FIND_WINDOW_SECONDS)
     .sort((a, b) => b.date - a.date);
   return { chatId: recent.length ? String(recent[0].chat.id) : null };
+});
+
+// ---------------------------------------------------------------------------
+// Role claims for Storage
+// Storage rules cannot read the Realtime Database, so an approved user's role is copied into a
+// "role" custom claim on their account, which storage.rules checks. Not approved = no claim.
+// ---------------------------------------------------------------------------
+async function applyRoleClaim(uid) {
+  // Read the role now rather than trusting the event: events can arrive out of order
+  const readRole = async () => {
+    const stored = (await getDatabase().ref(`users/${uid}/role`).once('value')).val();
+    return STAFF_ROLES.includes(stored) ? stored : null;
+  };
+  const role = await readRole();
+  let account;
+  try {
+    account = await getAuth().getUser(uid);
+  } catch (e) {
+    if (e.code === 'auth/user-not-found') return null;
+    throw e;
+  }
+  const { role: current = null, ...claims } = account.customClaims || {};
+  if (current === role) return role;
+  await getAuth().setCustomUserClaims(uid, role ? { ...claims, role } : claims);
+  // Changed again meanwhile? Go round once more, so an old role can't overwrite a newer one
+  return (await readRole()) === role ? role : applyRoleClaim(uid);
+}
+
+// Runs on approval, role change and removal. A token already issued keeps its old claim for up to an hour.
+exports.syncRoleClaim = onValueWritten(
+  // Must match the database's region, which the emulator fixes at us-central1
+  { ref: '/users/{uid}/role', region: IN_EMULATOR ? 'us-central1' : 'asia-southeast1', memory: '256MiB', retry: true },
+  event => applyRoleClaim(event.params.uid)
+);
+
+// The page calls this when its token is behind, which also covers users approved before claims existed.
+exports.syncMyRole = onCall(CALLABLE_OPTIONS, async request => {
+  const { uid } = await requireAppUser(request);
+  return { role: await applyRoleClaim(uid) };
 });
